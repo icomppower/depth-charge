@@ -1,0 +1,760 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>深海獵殺 Depth Charge</title>
+<style>
+  :root{
+    --ink-0:#020814; --ink-1:#04101f; --ink-2:#07182b; --ink-3:#0c2740;
+    --foam:#dff3ff; --hull:#8fa4b8; --brass:#e7c07a; --danger:#ff5d5d;
+    --sonar:#4ee6c6; --sonar-dim:#1c5a4f;
+  }
+  *{box-sizing:border-box;}
+  html,body{height:100%;margin:0;background:var(--ink-0);overflow:hidden;
+    font-family:"Helvetica Neue",Arial,"PingFang TC","Microsoft JhengHei",sans-serif;}
+  body{display:flex;align-items:center;justify-content:center;}
+  #wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;}
+  canvas{background:var(--ink-0);image-rendering:crisp-edges;box-shadow:0 0 60px rgba(0,0,0,.6);
+    max-width:100vw;max-height:100vh;}
+  #hint{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);
+    color:#9fd6ff;opacity:.75;font-size:13px;letter-spacing:.3px;text-align:center;
+    text-shadow:0 1px 3px #000;pointer-events:none;}
+  #hint b{color:var(--foam);}
+  #debugPanel{position:absolute;top:6px;left:6px;color:#8ff;font:11px/1.4 monospace;
+    background:rgba(0,10,20,.55);padding:6px 8px;border-radius:4px;white-space:pre;
+    pointer-events:none;display:none;}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="560"></canvas>
+  <div id="hint">← → 移動驅逐艦　·　↑ ↓ 調整深水炸彈引爆深度　·　空白鍵 投擲　·　Enter 重新開始</div>
+  <div id="debugPanel"></div>
+</div>
+<script>
+(function(){
+"use strict";
+
+/* ============================== 基本設定 Constants ============================== */
+var W = 960, H = 560;
+var SURFACE_Y = 78;
+var FLOOR_Y = 528;
+var DEPTH_MIN = 130, DEPTH_MAX = 500;
+var SHIP_HALF_W = 34;
+var SHIP_SPEED = 260;
+var DEPTH_ADJUST_SPEED = 210;
+var CHARGE_FALL_SPEED = 340;
+var CHARGE_COOLDOWN = 0.46;
+var EXPLOSION_RADIUS = 58;
+var EXPLOSION_LIFE = 0.38;
+var TORPEDO_SPEED = 170;
+var START_LIVES = 5;
+var COMBO_STEP = 0.15;
+var COMBO_MAX_STACKS = 10;
+var INVULN_TIME = 1.1;
+var FAST_FORWARD = 6; // simulation speedup multiplier when ?auto=1
+
+var params = new URLSearchParams(location.search);
+var AUTO = params.get("auto") === "1";
+var AUTO_DEBUG_UI = params.get("debugui") === "1";
+
+/* ============================== Canvas / scaling ============================== */
+var canvas = document.getElementById("game");
+var ctx = canvas.getContext("2d");
+
+function fitCanvas(){
+  var scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  scale = Math.max(scale, 0.4);
+  canvas.style.width = (W*scale)+"px";
+  canvas.style.height = (H*scale)+"px";
+}
+window.addEventListener("resize", fitCanvas);
+fitCanvas();
+
+/* ============================== Audio (gated behind real user gesture) ============================== */
+var audioCtx = null;
+function ensureAudio(){
+  if (AUTO) return null; // never touch audio in the headless autoplay harness
+  if (!audioCtx){
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    audioCtx = new AC();
+  }
+  if (audioCtx.state === "suspended") audioCtx.resume();
+  return audioCtx;
+}
+function tone(freq, dur, type, gainPeak, whenOffset){
+  if (!audioCtx) return;
+  var t0 = audioCtx.currentTime + (whenOffset||0);
+  var osc = audioCtx.createOscillator();
+  var g = audioCtx.createGain();
+  osc.type = type || "sine";
+  osc.frequency.setValueAtTime(freq, t0);
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(Math.max(gainPeak||0.2,0.0001), t0+0.015);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0+dur);
+  osc.connect(g); g.connect(audioCtx.destination);
+  osc.start(t0); osc.stop(t0+dur+0.02);
+  return osc;
+}
+function noiseBurst(dur, gainPeak, lowpassFreq){
+  if (!audioCtx) return;
+  var bufSize = Math.floor(audioCtx.sampleRate * dur);
+  var buf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+  var data = buf.getChannelData(0);
+  for (var i=0;i<bufSize;i++) data[i] = (Math.random()*2-1) * (1 - i/bufSize);
+  var src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  var filt = audioCtx.createBiquadFilter();
+  filt.type = "lowpass";
+  filt.frequency.value = lowpassFreq || 800;
+  var g = audioCtx.createGain();
+  g.gain.setValueAtTime(gainPeak||0.3, audioCtx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime+dur);
+  src.connect(filt); filt.connect(g); g.connect(audioCtx.destination);
+  src.start();
+}
+function sfxDrop(){ tone(340,0.12,"sine",0.15); }
+function sfxSplash(){ noiseBurst(0.25, 0.18, 1200); }
+function sfxBoom(){ noiseBurst(0.5, 0.5, 260); tone(70,0.4,"triangle",0.35); }
+function sfxHit(){ noiseBurst(0.35,0.4,500); tone(120,0.3,"sawtooth",0.3); }
+function sfxTorpedo(){ tone(520,0.18,"square",0.1); }
+function sfxWaveClear(){
+  tone(523,0.14,"sine",0.22,0); tone(659,0.14,"sine",0.22,0.12);
+  tone(784,0.22,"sine",0.24,0.24);
+}
+function sfxGameOver(){
+  tone(220,0.3,"sawtooth",0.25,0); tone(160,0.35,"sawtooth",0.25,0.2); tone(100,0.5,"sawtooth",0.3,0.4);
+}
+
+/* ============================== Game state ============================== */
+function freshState(){
+  return {
+    running: true,
+    gameOver: false,
+    time: 0,
+    wave: 1,
+    score: 0,
+    bestWave: 1,
+    bestScore: 0,
+    lives: START_LIVES,
+    invuln: 0,
+    combo: 0,          // consecutive-kill stack count
+    subsSunk: 0,
+    subsSunkAllTime: 0,
+    chargesDropped: 0,
+    torpedoesFired: 0,
+    torpedoHits: 0,
+    restarts: 0,
+    lastProgressT: 0,  // sim time of last score/wave change (for stuck detection, informational)
+    waveClears: [],
+    ship: { x: W/2, moveDir: 0 },
+    targetDepth: 260,
+    depthDir: 0,
+    chargeCooldown: 0,
+    charges: [],
+    torpedoes: [],
+    subs: [],
+    explosions: [],
+    particles: [],
+    waveConfig: null,
+    waveSpawnQueue: 0,
+    waveSpawnTimer: 0,
+    waveIntermission: 0, // countdown shown between waves
+    flashT: 0,
+    flashMsg: ""
+  };
+}
+var S = freshState();
+
+function waveConfig(n){
+  var subCount = Math.min(6 + n*2, 26);
+  var speedMin = 42 + n*7;
+  var speedMax = 92 + n*13;
+  var toughChance = Math.min(0.55, Math.max(0, (n-2)*0.09));
+  var fireChance = Math.min(0.85, 0.12 + n*0.07);   // chance/sec-ish gate per sub check
+  var spawnInterval = Math.max(0.35, 1.05 - n*0.06);
+  var evasive = n >= 4;
+  return {
+    n: n,
+    subCount: subCount,
+    speedMin: speedMin, speedMax: speedMax,
+    toughChance: toughChance,
+    fireChance: fireChance,
+    spawnInterval: spawnInterval,
+    evasive: evasive,
+    maxAlive: Math.min(3 + Math.floor(n/2), 8)
+  };
+}
+
+function startWave(n){
+  S.wave = n;
+  S.bestWave = Math.max(S.bestWave, n);
+  S.waveConfig = waveConfig(n);
+  S.waveSpawnQueue = S.waveConfig.subCount;
+  S.waveSpawnTimer = 0;
+  S.subsSunk = 0;
+  S.waveIntermission = 0;
+  S.lastProgressT = S.time;
+}
+startWave(1);
+
+/* ============================== Helpers ============================== */
+function rand(a,b){ return a + Math.random()*(b-a); }
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+
+function spawnSub(){
+  var cfg = S.waveConfig;
+  var fromLeft = Math.random() < 0.5;
+  var tough = Math.random() < cfg.toughChance;
+  var speed = rand(cfg.speedMin, cfg.speedMax) * (tough ? 0.82 : 1);
+  var depth = rand(DEPTH_MIN+20, DEPTH_MAX-20);
+  S.subs.push({
+    x: fromLeft ? -40 : W+40,
+    y: depth,
+    baseY: depth,
+    vx: fromLeft ? speed : -speed,
+    w: tough ? 58 : 46,
+    h: tough ? 26 : 20,
+    hp: tough ? 2 : 1,
+    maxHp: tough ? 2 : 1,
+    tough: tough,
+    fireCd: rand(0.8, 2.2),
+    evadePhase: rand(0, Math.PI*2),
+    alive: true,
+    flashT: 0
+  });
+}
+
+function dropCharge(){
+  if (S.gameOver || S.chargeCooldown > 0) return;
+  S.chargeCooldown = CHARGE_COOLDOWN;
+  S.charges.push({
+    x: S.ship.x, y: SURFACE_Y+10, vy: CHARGE_FALL_SPEED,
+    targetDepth: S.targetDepth, exploded: false
+  });
+  S.chargesDropped++;
+  sfxDrop();
+}
+
+function explodeAt(x,y){
+  S.explosions.push({x:x,y:y,t:0,life:EXPLOSION_LIFE});
+  sfxBoom();
+  for (var i=0;i<S.subs.length;i++){
+    var sub = S.subs[i];
+    if (!sub.alive) continue;
+    var dx = sub.x - x, dy = sub.y - y;
+    if (dx*dx+dy*dy <= EXPLOSION_RADIUS*EXPLOSION_RADIUS){
+      sub.hp--;
+      sub.flashT = 0.15;
+      if (sub.hp <= 0){
+        killSub(sub);
+      }
+    }
+  }
+}
+
+function killSub(sub){
+  sub.alive = false;
+  S.combo = Math.min(S.combo+1, COMBO_MAX_STACKS);
+  var mult = 1 + S.combo*COMBO_STEP;
+  var base = sub.tough ? 250 : 100;
+  var gained = Math.round(base*mult);
+  S.score += gained;
+  S.bestScore = Math.max(S.bestScore, S.score);
+  S.subsSunk++;
+  S.subsSunkAllTime++;
+  S.lastProgressT = S.time;
+  spawnParticleBurst(sub.x, sub.y);
+}
+
+function spawnParticleBurst(x,y){
+  for (var i=0;i<10;i++){
+    S.particles.push({
+      x:x, y:y, t:0, life: 0.5+Math.random()*0.3,
+      vx: rand(-90,90), vy: rand(-60,20)
+    });
+  }
+}
+
+function hitPlayer(){
+  if (S.invuln > 0 || S.gameOver) return;
+  S.lives--;
+  S.combo = 0;
+  S.invuln = INVULN_TIME;
+  S.torpedoHits++;
+  sfxHit();
+  if (S.lives <= 0){
+    triggerGameOver();
+  }
+}
+
+function triggerGameOver(){
+  S.gameOver = true;
+  S.flashMsg = "任務失敗 GAME OVER";
+  S.flashT = 999;
+  sfxGameOver();
+  if (AUTO){
+    S._autoRestartAt = S.time + 0.6; // let harness observe the state briefly, then restart
+  }
+}
+
+function restartGame(){
+  var bw = S.bestWave, bs = S.bestScore, rs = S.restarts+1, allTime = S.subsSunkAllTime;
+  S = freshState();
+  S.bestWave = bw; S.bestScore = bs; S.restarts = rs; S.subsSunkAllTime = allTime;
+  startWave(1);
+}
+
+/* ============================== Input ============================== */
+var keys = {};
+window.addEventListener("keydown", function(e){
+  ensureAudio();
+  if (e.repeat) { handleKey(e.code, true); return; }
+  keys[e.code] = true;
+  handleKey(e.code, false);
+});
+window.addEventListener("keyup", function(e){ keys[e.code] = false; });
+
+function handleKey(code, repeat){
+  if (code === "Space" && !repeat){ dropCharge(); e_prevent(); }
+  if (code === "Enter" && S.gameOver){ restartGame(); }
+}
+function e_prevent(){}
+
+function pollHeldKeys(dt){
+  var moveDir = 0;
+  if (keys["ArrowLeft"] || keys["KeyA"]) moveDir -= 1;
+  if (keys["ArrowRight"] || keys["KeyD"]) moveDir += 1;
+  var depthDir = 0;
+  if (keys["ArrowUp"] || keys["KeyW"]) depthDir -= 1;
+  if (keys["ArrowDown"] || keys["KeyS"]) depthDir += 1;
+  if (keys["Space"]) dropCharge();
+  applyControl(moveDir, depthDir, dt);
+}
+
+function applyControl(moveDir, depthDir, dt){
+  S.ship.x = clamp(S.ship.x + moveDir*SHIP_SPEED*dt, SHIP_HALF_W+4, W-SHIP_HALF_W-4);
+  S.targetDepth = clamp(S.targetDepth + depthDir*DEPTH_ADJUST_SPEED*dt, DEPTH_MIN, DEPTH_MAX);
+}
+
+/* ============================== Autopilot (?auto=1) ============================== */
+var auto = {
+  decisionT: 0,
+  targetSub: null
+};
+function autoStep(dt){
+  auto.decisionT -= dt;
+  if (auto.decisionT <= 0 || !auto.targetSub || !auto.targetSub.alive){
+    auto.decisionT = 0.12;
+    // pick nearest alive sub, weighted toward ones close to current x
+    var best = null, bestScore = Infinity;
+    for (var i=0;i<S.subs.length;i++){
+      var sub = S.subs[i];
+      if (!sub.alive) continue;
+      var d = Math.abs(sub.x - S.ship.x);
+      if (d < bestScore){ bestScore = d; best = sub; }
+    }
+    auto.targetSub = best;
+  }
+
+  var moveDir = 0, depthDir = 0;
+
+  // Dodge: find closest threatening torpedo
+  var threat = null, threatDist = Infinity;
+  for (var j=0;j<S.torpedoes.length;j++){
+    var tp = S.torpedoes[j];
+    if (tp.exploded) continue;
+    if (tp.y < SURFACE_Y+220){
+      var dist = Math.abs(tp.x - S.ship.x);
+      if (dist < 90 && dist < threatDist){ threatDist = dist; threat = tp; }
+    }
+  }
+
+  if (threat){
+    moveDir = (threat.x < S.ship.x) ? 1 : -1;
+  } else if (auto.targetSub){
+    var t = auto.targetSub;
+    // lead the shot: predict where the sub will be when a charge dropped now
+    // finally reaches its current depth, and steer/aim at that point instead
+    // of the sub's current position.
+    var fallTime = Math.max(0, (t.y - (SURFACE_Y+10)) / CHARGE_FALL_SPEED);
+    var predictedX = clamp(t.x + t.vx*fallTime, SHIP_HALF_W+4, W-SHIP_HALF_W-4);
+
+    if (predictedX > S.ship.x + 5) moveDir = 1;
+    else if (predictedX < S.ship.x - 5) moveDir = -1;
+    if (S.targetDepth < t.y - 10) depthDir = 1;
+    else if (S.targetDepth > t.y + 10) depthDir = -1;
+
+    var aligned = Math.abs(S.ship.x - predictedX) < 20;
+    var depthOk = Math.abs(S.targetDepth - t.y) < 26;
+    if (aligned && depthOk) dropCharge();
+  }
+
+  applyControl(moveDir, depthDir, dt);
+}
+
+/* ============================== Update loop ============================== */
+function updateSubs(dt){
+  var cfg = S.waveConfig;
+  for (var i=0;i<S.subs.length;i++){
+    var sub = S.subs[i];
+    if (!sub.alive) continue;
+    sub.x += sub.vx*dt;
+    if (cfg.evasive){
+      sub.evadePhase += dt*1.3;
+      sub.y = clamp(sub.baseY + Math.sin(sub.evadePhase)*36, DEPTH_MIN, DEPTH_MAX);
+    }
+    if (sub.x < -60) sub.x = W+55;
+    if (sub.x > W+60) sub.x = -55;
+    if (sub.flashT > 0) sub.flashT -= dt;
+
+    sub.fireCd -= dt;
+    if (sub.fireCd <= 0){
+      sub.fireCd = rand(1.4, 3.2) / Math.max(cfg.fireChance,0.05) * 0.3;
+      if (Math.abs(sub.x - S.ship.x) < 260 && Math.random() < cfg.fireChance){
+        S.torpedoes.push({x:sub.x, y:sub.y, vy:-TORPEDO_SPEED, exploded:false});
+        S.torpedoesFired++;
+        sfxTorpedo();
+      }
+    }
+  }
+}
+
+function updateCharges(dt){
+  for (var i=S.charges.length-1;i>=0;i--){
+    var c = S.charges[i];
+    c.y += c.vy*dt;
+    if (!c.exploded && (c.y >= c.targetDepth || c.y >= FLOOR_Y)){
+      c.exploded = true;
+      explodeAt(c.x, Math.min(c.y, FLOOR_Y));
+    }
+    if (c.exploded || c.y > FLOOR_Y+10) S.charges.splice(i,1);
+  }
+}
+
+function updateTorpedoes(dt){
+  for (var i=S.torpedoes.length-1;i>=0;i--){
+    var tp = S.torpedoes[i];
+    tp.y += tp.vy*dt;
+    if (!tp.exploded && tp.y <= SURFACE_Y+14){
+      if (Math.abs(tp.x - S.ship.x) < SHIP_HALF_W){
+        hitPlayer();
+      }
+      tp.exploded = true;
+    }
+    if (tp.exploded || tp.y < -20) S.torpedoes.splice(i,1);
+  }
+}
+
+function updateExplosionsAndParticles(dt){
+  for (var i=S.explosions.length-1;i>=0;i--){
+    S.explosions[i].t += dt;
+    if (S.explosions[i].t > S.explosions[i].life) S.explosions.splice(i,1);
+  }
+  for (var j=S.particles.length-1;j>=0;j--){
+    var p = S.particles[j];
+    p.t += dt; p.x += p.vx*dt; p.y += p.vy*dt; p.vy += 60*dt;
+    if (p.t > p.life) S.particles.splice(j,1);
+  }
+  S.subs = S.subs.filter(function(s){ return s.alive || true; }); // keep array simple; dead subs removed below
+  S.subs = S.subs.filter(function(s){ return s.alive; });
+}
+
+function updateWave(dt){
+  var cfg = S.waveConfig;
+  if (S.waveIntermission > 0){
+    S.waveIntermission -= dt;
+    if (S.waveIntermission <= 0){
+      startWave(S.wave+1);
+      sfxWaveClear();
+    }
+    return;
+  }
+  var aliveCount = S.subs.length;
+  if (S.waveSpawnQueue > 0){
+    S.waveSpawnTimer -= dt;
+    if (S.waveSpawnTimer <= 0 && aliveCount < cfg.maxAlive){
+      spawnSub();
+      S.waveSpawnQueue--;
+      S.waveSpawnTimer = cfg.spawnInterval;
+    }
+  } else if (aliveCount === 0 && S.waveIntermission <= 0){
+    S.waveIntermission = 1.4;
+    S.flashMsg = "波次 " + S.wave + " 清除！";
+    S.flashT = 1.6;
+  }
+}
+
+var SUBSTEP = 1/120;
+function stepSim(dt){
+  if (S.gameOver){
+    if (AUTO && S._autoRestartAt != null && S.time >= S._autoRestartAt){
+      restartGame();
+    }
+    S.time += dt;
+    return;
+  }
+  if (S.chargeCooldown > 0) S.chargeCooldown -= dt;
+  if (S.invuln > 0) S.invuln -= dt;
+  if (S.flashT > 0) S.flashT -= dt;
+
+  if (AUTO) autoStep(dt); else pollHeldKeys(dt);
+
+  updateSubs(dt);
+  updateCharges(dt);
+  updateTorpedoes(dt);
+  updateExplosionsAndParticles(dt);
+  updateWave(dt);
+
+  S.time += dt;
+}
+
+/* ============================== Rendering ============================== */
+function drawBackground(){
+  var g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0, "#04101f");
+  g.addColorStop(0.08, "#061a30");
+  g.addColorStop(0.5, "#0a2340");
+  g.addColorStop(1, "#01070f");
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,W,H);
+
+  // moonlight glints on the surface
+  ctx.fillStyle = "rgba(180,220,255,0.5)";
+  for (var i=0;i<6;i++){
+    var gx = (i*173 + (S.time*18)%W) % W;
+    ctx.fillRect(gx, SURFACE_Y-4, 26, 2);
+  }
+
+  // surface line
+  ctx.strokeStyle = "rgba(200,230,255,0.35)";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0,SURFACE_Y); ctx.lineTo(W,SURFACE_Y); ctx.stroke();
+
+  // seafloor
+  ctx.fillStyle = "#020509";
+  ctx.fillRect(0, FLOOR_Y+8, W, H-(FLOOR_Y+8));
+  ctx.strokeStyle = "rgba(120,160,190,0.25)";
+  ctx.beginPath(); ctx.moveTo(0,FLOOR_Y+8); ctx.lineTo(W,FLOOR_Y+8); ctx.stroke();
+}
+
+function drawDepthGauge(){
+  var gx = 26, gy = SURFACE_Y+6, gh = FLOOR_Y-SURFACE_Y-6;
+  ctx.fillStyle = "rgba(6,20,36,0.7)";
+  ctx.fillRect(gx-12, gy, 24, gh);
+  ctx.strokeStyle = "rgba(150,200,230,0.4)";
+  ctx.strokeRect(gx-12, gy, 24, gh);
+  var markerY = gy + (S.targetDepth-DEPTH_MIN)/(DEPTH_MAX-DEPTH_MIN) * gh;
+  ctx.fillStyle = "var(--brass)";
+  ctx.fillStyle = "#e7c07a";
+  ctx.beginPath();
+  ctx.moveTo(gx-14, markerY);
+  ctx.lineTo(gx+2, markerY-6);
+  ctx.lineTo(gx+2, markerY+6);
+  ctx.closePath(); ctx.fill();
+
+  // detonation depth guideline across the sea
+  ctx.strokeStyle = "rgba(231,192,122,0.35)";
+  ctx.setLineDash([6,6]);
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(gx+16, markerY); ctx.lineTo(W-10, markerY); ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawShip(){
+  var x = S.ship.x, y = SURFACE_Y;
+  var blink = S.invuln > 0 && Math.floor(S.time*12)%2===0;
+  ctx.save();
+  ctx.translate(x,y);
+  ctx.globalAlpha = blink ? 0.35 : 1;
+  ctx.fillStyle = "#8fa4b8";
+  ctx.beginPath();
+  ctx.moveTo(-SHIP_HALF_W, 0);
+  ctx.lineTo(-SHIP_HALF_W+8, -10);
+  ctx.lineTo(SHIP_HALF_W-14, -10);
+  ctx.lineTo(SHIP_HALF_W, 0);
+  ctx.lineTo(SHIP_HALF_W-6, 6);
+  ctx.lineTo(-SHIP_HALF_W+6, 6);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#5c7690";
+  ctx.fillRect(-8,-20,16,10);
+  ctx.fillStyle = "#3c4f61";
+  ctx.fillRect(-2,-30,4,10);
+  ctx.restore();
+}
+
+function drawSubs(){
+  for (var i=0;i<S.subs.length;i++){
+    var sub = S.subs[i];
+    ctx.save();
+    ctx.translate(sub.x, sub.y);
+    if (sub.vx < 0) ctx.scale(-1,1);
+    ctx.fillStyle = sub.flashT>0 ? "#ffffff" : (sub.tough ? "#5a6b4a" : "#3f5142");
+    ctx.beginPath();
+    ctx.moveTo(-sub.w/2, 0);
+    ctx.quadraticCurveTo(-sub.w/2, -sub.h/2, 0, -sub.h/2);
+    ctx.quadraticCurveTo(sub.w/2-4, -sub.h/2, sub.w/2, 0);
+    ctx.quadraticCurveTo(sub.w/2-4, sub.h/2, 0, sub.h/2);
+    ctx.quadraticCurveTo(-sub.w/2, sub.h/2, -sub.w/2, 0);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#26301f";
+    ctx.fillRect(-6,-sub.h/2-6,12,7);
+    if (sub.tough){
+      ctx.fillStyle = "rgba(255,255,255,0.6)";
+      ctx.fillRect(-sub.w/2+6, -3, (sub.w-12)*(sub.hp/sub.maxHp), 2);
+    }
+    ctx.restore();
+  }
+}
+
+function drawCharges(){
+  ctx.fillStyle = "#cfd8de";
+  for (var i=0;i<S.charges.length;i++){
+    var c = S.charges[i];
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, 5, 0, Math.PI*2);
+    ctx.fill();
+  }
+}
+function drawTorpedoes(){
+  ctx.fillStyle = "#ffb347";
+  for (var i=0;i<S.torpedoes.length;i++){
+    var t = S.torpedoes[i];
+    ctx.fillRect(t.x-2, t.y-9, 4, 12);
+  }
+}
+function drawExplosions(){
+  for (var i=0;i<S.explosions.length;i++){
+    var ex = S.explosions[i];
+    var p = ex.t/ex.life;
+    var r = EXPLOSION_RADIUS * (0.3+p*0.9);
+    ctx.strokeStyle = "rgba(255,220,150,"+(1-p)+")";
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(ex.x, ex.y, r, 0, Math.PI*2); ctx.stroke();
+    ctx.fillStyle = "rgba(255,180,90,"+((1-p)*0.25)+")";
+    ctx.beginPath(); ctx.arc(ex.x, ex.y, r*0.6, 0, Math.PI*2); ctx.fill();
+  }
+  for (var j=0;j<S.particles.length;j++){
+    var pt = S.particles[j];
+    var a = 1 - pt.t/pt.life;
+    ctx.fillStyle = "rgba(200,230,255,"+a+")";
+    ctx.fillRect(pt.x-2,pt.y-2,3,3);
+  }
+}
+
+function drawHUD(){
+  ctx.textBaseline = "top";
+  ctx.fillStyle = "#dff3ff";
+  ctx.font = "bold 20px Helvetica, Arial";
+  ctx.fillText("分數 " + S.score, 16, 12);
+  ctx.font = "14px Helvetica, Arial";
+  ctx.fillStyle = "#9fd6ff";
+  ctx.fillText("波次 " + S.wave, 200, 16);
+  ctx.fillText("連擊 x" + (1+S.combo*COMBO_STEP).toFixed(2), 300, 16);
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#ff8a8a";
+  var lifeStr = "";
+  for (var i=0;i<S.lives;i++) lifeStr += "♥ ";
+  ctx.fillText(lifeStr.trim(), W-16, 12);
+  ctx.textAlign = "left";
+
+  if (S.flashT > 0 && S.flashMsg){
+    ctx.textAlign = "center";
+    ctx.font = "bold 28px Helvetica, Arial";
+    ctx.fillStyle = "rgba(255,230,180,"+Math.min(1,S.flashT)+")";
+    ctx.fillText(S.flashMsg, W/2, H/2-60);
+    ctx.textAlign = "left";
+  }
+
+  if (S.gameOver){
+    ctx.fillStyle = "rgba(2,5,10,0.55)";
+    ctx.fillRect(0,0,W,H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ff6b6b";
+    ctx.font = "bold 40px Helvetica, Arial";
+    ctx.fillText("任務失敗", W/2, H/2-60);
+    ctx.font = "16px Helvetica, Arial";
+    ctx.fillStyle = "#dff3ff";
+    ctx.fillText("最終分數 " + S.score + "　抵達波次 " + S.wave, W/2, H/2-8);
+    if (!AUTO) ctx.fillText("按 Enter 重新開始", W/2, H/2+22);
+    ctx.textAlign = "left";
+  }
+}
+
+function render(){
+  drawBackground();
+  drawDepthGauge();
+  drawExplosions();
+  drawSubs();
+  drawTorpedoes();
+  drawCharges();
+  drawShip();
+  drawHUD();
+}
+
+/* ============================== Main loop ============================== */
+var lastT = null;
+function frame(ts){
+  if (lastT == null) lastT = ts;
+  var elapsed = Math.min((ts-lastT)/1000, 0.05);
+  lastT = ts;
+
+  var dt = elapsed * (AUTO ? FAST_FORWARD : 1);
+  var steps = Math.max(1, Math.round(dt / SUBSTEP));
+  var stepDt = dt / steps;
+  for (var i=0;i<steps;i++) stepSim(stepDt);
+
+  render();
+  updateDebugExport();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* ============================== Debug export ============================== */
+var debugPanel = document.getElementById("debugPanel");
+if (AUTO_DEBUG_UI) debugPanel.style.display = "block";
+
+function updateDebugExport(){
+  var d = {
+    auto: AUTO,
+    time: +S.time.toFixed(2),
+    wave: S.wave,
+    score: S.score,
+    bestWave: S.bestWave,
+    bestScore: S.bestScore,
+    lives: S.lives,
+    combo: S.combo,
+    comboMult: +(1+S.combo*COMBO_STEP).toFixed(2),
+    gameOver: S.gameOver,
+    restarts: S.restarts,
+    subsSunkAllTime: S.subsSunkAllTime,
+    chargesDropped: S.chargesDropped,
+    torpedoesFired: S.torpedoesFired,
+    torpedoHits: S.torpedoHits,
+    aliveSubs: S.subs.length,
+    waveConfig: S.waveConfig ? {
+      n: S.waveConfig.n, subCount: S.waveConfig.subCount,
+      speedMin: Math.round(S.waveConfig.speedMin), speedMax: Math.round(S.waveConfig.speedMax),
+      toughChance: +S.waveConfig.toughChance.toFixed(2),
+      fireChance: +S.waveConfig.fireChance.toFixed(2),
+      evasive: S.waveConfig.evasive
+    } : null
+  };
+  window.__debug = d;
+  if (AUTO_DEBUG_UI) debugPanel.textContent = JSON.stringify(d, null, 1);
+}
+
+/* expose minimal control hooks (harmless outside of the auto harness) */
+window.__controls = {
+  restart: restartGame,
+  dropCharge: dropCharge,
+  setMoveDir: function(){},
+};
+
+})();
+</script>
+</body>
+</html>
